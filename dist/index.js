@@ -7595,6 +7595,7 @@ async function run() {
     const template = core.getInput('template');
     const readme = core.getInput('readme');
     const includeForks = core.getInput('includeForks') === 'true';
+    const excludeLanguages = parseExcludeLanguages(core.getInput('excludeLanguages'));
     const gql = graphql_1.graphql.defaults({
         headers: { authorization: `token ${token}` },
     });
@@ -7603,7 +7604,7 @@ async function run() {
     const totalReviews = await getTotalReviews(gql, contributionYears);
     const repositoryContributions = await getRepositoryContributions(gql, contributionYears);
     let o = await fs_1.promises.readFile(template, { encoding: 'utf8' });
-    o = replaceLanguageTemplate(o, repositoryContributions);
+    o = replaceLanguageTemplate(o, repositoryContributions, excludeLanguages);
     o = replaceStringTemplate(o, TPL_STR.ACCOUNT_AGE, accountAge);
     o = replaceStringTemplate(o, TPL_STR.ISSUES, issues);
     o = replaceStringTemplate(o, TPL_STR.PULL_REQUESTS, pullRequests);
@@ -7614,6 +7615,13 @@ async function run() {
     o = replaceStringTemplate(o, TPL_STR.REPOSITORIES_CONTRIBUTED_TO, repositoriesContributedTo);
     o = replaceStringTemplate(o, TPL_STR.STARS, stars);
     await fs_1.promises.writeFile(readme, o);
+}
+/** Parses the comma-separated `excludeLanguages` input into a Set of normalized (trimmed, lower-cased) language names. */
+function parseExcludeLanguages(input) {
+    return new Set(input
+        .split(',')
+        .map(name => name.trim().toLowerCase())
+        .filter(name => name.length > 0));
 }
 async function getUserInfo(gql, includeForks = false) {
     const query = `{
@@ -7717,17 +7725,12 @@ async function getRepositoryContributions(gql, contributionYears) {
             const existing = repoCommitMap.get(repoKey);
             if (existing) {
                 existing.userCommits += contrib.contributions.totalCount;
-                existing.commitRatio =
-                    existing.userCommits / existing.totalRepoCommits;
             }
             else {
-                const userCommits = contrib.contributions.totalCount;
-                const commitRatio = userCommits / totalRepoCommits;
                 repoCommitMap.set(repoKey, {
                     repository: contrib.repository,
-                    userCommits,
+                    userCommits: contrib.contributions.totalCount,
                     totalRepoCommits,
-                    commitRatio,
                 });
             }
         });
@@ -7760,7 +7763,9 @@ async function getTotalReviews(gql, contributionYears) {
             }
         }`;
         const result = await gql(query);
-        total += result.viewer.contributionsCollection.totalPullRequestReviewContributions;
+        total +=
+            result.viewer.contributionsCollection
+                .totalPullRequestReviewContributions;
     }
     return total;
 }
@@ -7791,7 +7796,7 @@ function replaceStringTemplate(input, name, value) {
         ? encodeURIComponent(value)
         : String(value));
 }
-function replaceLanguageTemplate(input, repositoryContributions) {
+function replaceLanguageTemplate(input, repositoryContributions, excludeLanguages) {
     const rStart = buildRegex(TPL_STR.LANGUAGE_TEMPLATE_START, true);
     const rEnd = buildRegex(TPL_STR.LANGUAGE_TEMPLATE_END, true);
     const replacements = [];
@@ -7806,7 +7811,7 @@ function replaceLanguageTemplate(input, repositoryContributions) {
         if (endMatch === -1)
             continue;
         const str = s.substring(0, endMatch);
-        const replacement = getLanguages(repositoryContributions, max)
+        const replacement = getLanguages(repositoryContributions, max, excludeLanguages)
             .map(lang => {
             let res = str;
             res = replaceStringTemplate(res, TPL_STR.LANGUAGE_NAME, lang.name);
@@ -7832,15 +7837,20 @@ function replaceLanguageTemplate(input, repositoryContributions) {
     output = output.replace(rStart, '').replace(rEnd, '');
     return output;
 }
-function getLanguages(repositoryContributions, max) {
+function getLanguages(repositoryContributions, max, excludeLanguages) {
     const languages = new Map();
     core.debug(`repo count: ${repositoryContributions.length}`);
     for (const repoContrib of repositoryContributions) {
         const repo = repoContrib.repository;
         const userCommits = repoContrib.userCommits;
-        const commitRatio = repoContrib.commitRatio;
+        // Clamp to 1: user commits can exceed branch history (other branches, rebases, or the `|| 1` fallback).
+        const commitRatio = Math.min(1, userCommits / repoContrib.totalRepoCommits);
         core.debug(`${repo.owner.login}/${repo.name} (${userCommits} user commits, ${repoContrib.totalRepoCommits} total commits, ${(commitRatio * 100).toFixed(1)}% ratio)`);
         for (const lang of repo.languages.edges) {
+            // Skip excluded languages before aggregating, so the rest renormalize to 100%.
+            if (excludeLanguages.has(lang.node.name.toLowerCase())) {
+                continue;
+            }
             // Weight the language size by commit ratio for accurate representation
             // This gives higher weight to languages in repos where user has higher contribution percentage
             const weightedSize = lang.size * commitRatio;

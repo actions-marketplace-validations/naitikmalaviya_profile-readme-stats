@@ -16,6 +16,10 @@ inputs:
     description: 'Include forked repositories when calculating the stats'
     required: false
     default: 'false'
+  excludeLanguages:
+    description: 'Comma-separated language names to exclude from Top Languages (case-insensitive). Defaults to Bru (Bruno API collection files), which Linguist counts as markup but are generated data rather than code.'
+    required: false
+    default: 'Bru'
 runs:
   using: 'node20'
   main: 'dist/index.js'

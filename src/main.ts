@@ -27,6 +27,9 @@ async function run(): Promise<void> {
     const template = core.getInput('template')
     const readme = core.getInput('readme')
     const includeForks = core.getInput('includeForks') === 'true'
+    const excludeLanguages = parseExcludeLanguages(
+        core.getInput('excludeLanguages')
+    )
 
     const gql = graphql.defaults({
         headers: { authorization: `token ${token}` },
@@ -51,7 +54,7 @@ async function run(): Promise<void> {
     )
 
     let o = await fs.readFile(template, { encoding: 'utf8' })
-    o = replaceLanguageTemplate(o, repositoryContributions)
+    o = replaceLanguageTemplate(o, repositoryContributions, excludeLanguages)
     o = replaceStringTemplate(o, TPL_STR.ACCOUNT_AGE, accountAge)
     o = replaceStringTemplate(o, TPL_STR.ISSUES, issues)
     o = replaceStringTemplate(o, TPL_STR.PULL_REQUESTS, pullRequests)
@@ -66,6 +69,16 @@ async function run(): Promise<void> {
     )
     o = replaceStringTemplate(o, TPL_STR.STARS, stars)
     await fs.writeFile(readme, o)
+}
+
+/** Parses the comma-separated `excludeLanguages` input into a Set of normalized (trimmed, lower-cased) language names. */
+function parseExcludeLanguages(input: string): Set<string> {
+    return new Set(
+        input
+            .split(',')
+            .map(name => name.trim().toLowerCase())
+            .filter(name => name.length > 0)
+    )
 }
 
 interface Starrable {
@@ -215,7 +228,6 @@ async function getRepositoryContributions(
             repository: ContributionResult['viewer']['contributionsCollection']['commitContributionsByRepository'][0]['repository']
             userCommits: number
             totalRepoCommits: number
-            commitRatio: number
         }
     >()
 
@@ -265,28 +277,27 @@ async function getRepositoryContributions(
             contributionResult.viewer.contributionsCollection
                 .commitContributionsByRepository
 
-        yearContributions.forEach((contrib: ContributionResult['viewer']['contributionsCollection']['commitContributionsByRepository'][0]) => {
-            const repoKey = `${contrib.repository.owner.login}/${contrib.repository.name}`
-            const totalRepoCommits =
-                contrib.repository.defaultBranchRef?.target.history
-                    .totalCount || 1
-            const existing = repoCommitMap.get(repoKey)
+        yearContributions.forEach(
+            (
+                contrib: ContributionResult['viewer']['contributionsCollection']['commitContributionsByRepository'][0]
+            ) => {
+                const repoKey = `${contrib.repository.owner.login}/${contrib.repository.name}`
+                const totalRepoCommits =
+                    contrib.repository.defaultBranchRef?.target.history
+                        .totalCount || 1
+                const existing = repoCommitMap.get(repoKey)
 
-            if (existing) {
-                existing.userCommits += contrib.contributions.totalCount
-                existing.commitRatio =
-                    existing.userCommits / existing.totalRepoCommits
-            } else {
-                const userCommits = contrib.contributions.totalCount
-                const commitRatio = userCommits / totalRepoCommits
-                repoCommitMap.set(repoKey, {
-                    repository: contrib.repository,
-                    userCommits,
-                    totalRepoCommits,
-                    commitRatio,
-                })
+                if (existing) {
+                    existing.userCommits += contrib.contributions.totalCount
+                } else {
+                    repoCommitMap.set(repoKey, {
+                        repository: contrib.repository,
+                        userCommits: contrib.contributions.totalCount,
+                        totalRepoCommits,
+                    })
+                }
             }
-        })
+        )
     }
 
     return Array.from(repoCommitMap.values()).filter(
@@ -341,7 +352,9 @@ async function getTotalReviews(
             }
         }
         const result = await gql<Result>(query)
-        total += result.viewer.contributionsCollection.totalPullRequestReviewContributions
+        total +=
+            result.viewer.contributionsCollection
+                .totalPullRequestReviewContributions
     }
     return total
 }
@@ -406,8 +419,8 @@ function replaceLanguageTemplate(
         }
         userCommits: number
         totalRepoCommits: number
-        commitRatio: number
-    }>
+    }>,
+    excludeLanguages: Set<string>
 ) {
     const rStart = buildRegex(TPL_STR.LANGUAGE_TEMPLATE_START, true)
     const rEnd = buildRegex(TPL_STR.LANGUAGE_TEMPLATE_END, true)
@@ -422,7 +435,11 @@ function replaceLanguageTemplate(
         const endMatch = s.search(rEnd)
         if (endMatch === -1) continue
         const str = s.substring(0, endMatch)
-        const replacement = getLanguages(repositoryContributions, max)
+        const replacement = getLanguages(
+            repositoryContributions,
+            max,
+            excludeLanguages
+        )
             .map(lang => {
                 let res = str
                 res = replaceStringTemplate(
@@ -486,9 +503,9 @@ function getLanguages(
         }
         userCommits: number
         totalRepoCommits: number
-        commitRatio: number
     }>,
-    max: number
+    max: number,
+    excludeLanguages: Set<string>
 ) {
     interface Language {
         name: string
@@ -503,7 +520,11 @@ function getLanguages(
     for (const repoContrib of repositoryContributions) {
         const repo = repoContrib.repository
         const userCommits = repoContrib.userCommits
-        const commitRatio = repoContrib.commitRatio
+        // Clamp to 1: user commits can exceed branch history (other branches, rebases, or the `|| 1` fallback).
+        const commitRatio = Math.min(
+            1,
+            userCommits / repoContrib.totalRepoCommits
+        )
         core.debug(
             `${repo.owner.login}/${repo.name} (${userCommits} user commits, ${
                 repoContrib.totalRepoCommits
@@ -511,6 +532,11 @@ function getLanguages(
         )
 
         for (const lang of repo.languages.edges) {
+            // Skip excluded languages before aggregating, so the rest renormalize to 100%.
+            if (excludeLanguages.has(lang.node.name.toLowerCase())) {
+                continue
+            }
+
             // Weight the language size by commit ratio for accurate representation
             // This gives higher weight to languages in repos where user has higher contribution percentage
             const weightedSize = lang.size * commitRatio
